@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Simple image/photo icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,36h24c2.2,0 4,1.8 4,4v28c0,2.2 -1.8,4 -4,4H42c-2.2,0 -4,-1.8 -4,-4V40c0,-2.2 1.8,-4 4,-4z"/>
+    <path
+        android:fillColor="#2196F3"
+        android:pathData="M44,42h20v24H44V42z"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,48m-3,0a3,3 0,1 1,6 0a3,3 0,1 1,-6 0"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44,60l5,-6l4,5l6,-8l7,9H44z"/>
+    <!-- Download arrow -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,70l-6,-6h4v-6h4v6h4z"/>
+</vector>
