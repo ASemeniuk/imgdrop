@@ -11,6 +11,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import android.view.View
+import android.widget.EditText
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +27,7 @@ import com.imagedrop.databinding.ActivityMainBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.InetAddress
 
 class MainActivity : AppCompatActivity(), UploadProgressListener {
 
@@ -66,8 +68,82 @@ class MainActivity : AppCompatActivity(), UploadProgressListener {
             discoverServices()
         }
 
+        binding.manualButton.setOnClickListener {
+            showManualEntryDialog()
+        }
+
         binding.cancelButton.setOnClickListener {
             finish()
+        }
+    }
+
+    private fun showManualEntryDialog() {
+        val container = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(48, 32, 48, 0)
+        }
+
+        val ipEdit = EditText(this).apply {
+            hint = "192.168.1.100"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or
+                        android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setSingleLine()
+        }
+
+        val portEdit = EditText(this).apply {
+            hint = "12345"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine()
+        }
+
+        container.addView(TextView(this).apply { text = "IP Address" })
+        container.addView(ipEdit)
+        container.addView(TextView(this).apply {
+            text = "Port"
+            setPadding(0, 24, 0, 0)
+        })
+        container.addView(portEdit)
+
+        AlertDialog.Builder(this)
+            .setTitle("Enter server address")
+            .setView(container)
+            .setPositiveButton("Connect") { _, _ ->
+                val ip = ipEdit.text.toString().trim()
+                val port = portEdit.text.toString().trim()
+                parseAndConnect(ip, port)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun parseAndConnect(ip: String, portStr: String) {
+        if (ip.isEmpty()) {
+            showError("Please enter an IP address")
+            return
+        }
+
+        val port = portStr.toIntOrNull()
+        if (port == null || port < 1 || port > 65535) {
+            showError("Invalid port number")
+            return
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val address = InetAddress.getByName(ip)
+                val service = DiscoveredService(
+                    name = "Manual ($ip)",
+                    host = address,
+                    port = port
+                )
+                withContext(Dispatchers.Main) {
+                    startTransfer(service)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    showError("Invalid IP address: ${e.message}")
+                }
+            }
         }
     }
 

@@ -3,6 +3,7 @@ package com.imagedrop
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,10 @@ class ServiceDiscovery(private val context: Context) {
     private val nsdManager: NsdManager by lazy {
         context.getSystemService(Context.NSD_SERVICE) as NsdManager
     }
+    private val wifiManager: WifiManager by lazy {
+        context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    }
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private val discoveredServices = mutableListOf<NsdServiceInfo>()
     private val resolvedServices = mutableListOf<DiscoveredService>()
@@ -55,10 +60,31 @@ class ServiceDiscovery(private val context: Context) {
         emptyList()
     }
 
+    private fun acquireMulticastLock() {
+        if (multicastLock == null) {
+            multicastLock = wifiManager.createMulticastLock("imagedrop_discovery")
+            multicastLock?.setReferenceCounted(false)
+        }
+        if (multicastLock?.isHeld == false) {
+            multicastLock?.acquire()
+            Log.d(TAG, "Multicast lock acquired")
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        if (multicastLock?.isHeld == true) {
+            multicastLock?.release()
+            Log.d(TAG, "Multicast lock released")
+        }
+    }
+
     private suspend fun doDiscovery(): List<DiscoveredService> = withContext(Dispatchers.IO) {
         // Clean up any previous discovery
         stopDiscovery()
         delay(100) // Give NsdManager time to clean up
+
+        // Acquire multicast lock to receive mDNS packets
+        acquireMulticastLock()
 
         resolvedServices.clear()
         discoveredServices.clear()
@@ -119,8 +145,8 @@ class ServiceDiscovery(private val context: Context) {
                 delay(500)
             }
 
-            // Stop discovery before resolving
-            stopDiscovery()
+            // Stop NSD discovery before resolving (but keep multicast lock)
+            stopNsdDiscovery()
 
             // Resolve all discovered services
             val toResolve = synchronized(discoveredServices) { discoveredServices.toList() }
@@ -132,10 +158,26 @@ class ServiceDiscovery(private val context: Context) {
 
         } catch (e: Exception) {
             Log.e(TAG, "Discovery error", e)
-            stopDiscovery()
+            stopNsdDiscovery()
+        } finally {
+            releaseMulticastLock()
         }
 
         resolvedServices.toList()
+    }
+
+    private fun stopNsdDiscovery() {
+        try {
+            discoveryListener?.let { listener ->
+                nsdManager.stopServiceDiscovery(listener)
+            }
+        } catch (e: IllegalArgumentException) {
+            Log.d(TAG, "Discovery already stopped")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping discovery", e)
+        }
+        discoveryListener = null
+        isDiscovering = false
     }
 
     private suspend fun resolveService(serviceInfo: NsdServiceInfo): DiscoveredService? =
@@ -172,8 +214,6 @@ class ServiceDiscovery(private val context: Context) {
         }
 
     fun stopDiscovery() {
-        if (!isDiscovering && discoveryListener == null) return
-
         try {
             discoveryListener?.let { listener ->
                 nsdManager.stopServiceDiscovery(listener)
@@ -186,5 +226,6 @@ class ServiceDiscovery(private val context: Context) {
         }
         discoveryListener = null
         isDiscovering = false
+        releaseMulticastLock()
     }
 }
