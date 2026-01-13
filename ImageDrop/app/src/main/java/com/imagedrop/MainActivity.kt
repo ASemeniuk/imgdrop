@@ -33,8 +33,10 @@ class MainActivity : AppCompatActivity(), UploadProgressListener {
 
     companion object {
         private const val TAG = "MainActivity"
-        private const val DELETE_REQUEST_CODE = 1001
-        private const val PERMISSION_REQUEST_CODE = 1002
+        private const val DELETE_IMAGES_REQUEST_CODE = 1001
+        private const val DELETE_VIDEOS_REQUEST_CODE = 1002
+        private const val PERMISSION_IMAGES_REQUEST_CODE = 1003
+        private const val PERMISSION_VIDEOS_REQUEST_CODE = 1004
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -43,6 +45,16 @@ class MainActivity : AppCompatActivity(), UploadProgressListener {
 
     private var pendingFiles: List<FileInfo> = emptyList()
     private var discoveredServices: List<DiscoveredService> = emptyList()
+
+    // For sequential deletion of images and videos
+    private var pendingImageUris: List<Uri> = emptyList()
+    private var pendingVideoUris: List<Uri> = emptyList()
+    private var deletedImagesCount = 0
+    private var deletedVideosCount = 0
+
+    // File names by type (determined once before deletion starts)
+    private var imageFileNames: List<String> = emptyList()
+    private var videoFileNames: List<String> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,8 +97,7 @@ class MainActivity : AppCompatActivity(), UploadProgressListener {
 
         val ipEdit = EditText(this).apply {
             hint = "192.168.1.100"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER or
-                        android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
             setSingleLine()
         }
 
@@ -332,129 +343,260 @@ class MainActivity : AppCompatActivity(), UploadProgressListener {
     }
 
     private fun checkPermissionAndDelete() {
-        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_IMAGES
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
-        }
+        // On Android 11+, we handle images and videos separately with their own permissions
+        // On older versions, use the legacy storage permission
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            deletedImagesCount = 0
+            deletedVideosCount = 0
 
-        if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) {
-            deleteOriginalFiles()
+            // Determine file types ONCE and store them (URIs may become invalid after first deletion)
+            imageFileNames = pendingFiles.filter { file ->
+                contentResolver.getType(file.uri)?.startsWith("image/") == true
+            }.map { it.name }
+
+            videoFileNames = pendingFiles.filter { file ->
+                contentResolver.getType(file.uri)?.startsWith("video/") == true
+            }.map { it.name }
+
+            Log.d(TAG, "Files to delete: ${imageFileNames.size} images, ${videoFileNames.size} videos")
+
+            when {
+                imageFileNames.isNotEmpty() -> startImageDeletion()
+                videoFileNames.isNotEmpty() -> startVideoDeletion()
+                else -> {
+                    Toast.makeText(this, "No supported media files to delete", Toast.LENGTH_LONG).show()
+                    finish()
+                }
+            }
         } else {
-            ActivityCompat.requestPermissions(this, arrayOf(permission), PERMISSION_REQUEST_CODE)
+            val permission = Manifest.permission.READ_EXTERNAL_STORAGE
+            if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) {
+                deleteOriginalFilesLegacy()
+            } else {
+                ActivityCompat.requestPermissions(this, arrayOf(permission), PERMISSION_IMAGES_REQUEST_CODE)
+            }
+        }
+    }
+
+    private fun startImageDeletion() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val permission = Manifest.permission.READ_MEDIA_IMAGES
+            if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) {
+                queryAndDeleteImages()
+            } else {
+                ActivityCompat.requestPermissions(this, arrayOf(permission), PERMISSION_IMAGES_REQUEST_CODE)
+            }
+        } else {
+            queryAndDeleteImages()
+        }
+    }
+
+    private fun queryAndDeleteImages() {
+        pendingImageUris = imageFileNames.mapNotNull { findImageUriByName(it) }
+        Log.d(TAG, "Found ${pendingImageUris.size} images in MediaStore")
+
+        if (pendingImageUris.isEmpty()) {
+            // No images found in MediaStore, try videos if there are any
+            if (videoFileNames.isNotEmpty()) {
+                startVideoDeletion()
+            } else {
+                showDeletionSummary()
+            }
+        } else {
+            requestDeleteImages()
+        }
+    }
+
+    private fun startVideoDeletion() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val permission = Manifest.permission.READ_MEDIA_VIDEO
+            if (ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED) {
+                queryAndDeleteVideos()
+            } else {
+                ActivityCompat.requestPermissions(this, arrayOf(permission), PERMISSION_VIDEOS_REQUEST_CODE)
+            }
+        } else {
+            queryAndDeleteVideos()
+        }
+    }
+
+    private fun queryAndDeleteVideos() {
+        pendingVideoUris = videoFileNames.mapNotNull { findVideoUriByName(it) }
+        Log.d(TAG, "Found ${pendingVideoUris.size} videos in MediaStore")
+
+        if (pendingVideoUris.isEmpty()) {
+            showDeletionSummary()
+        } else {
+            requestDeleteVideos()
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == PERMISSION_REQUEST_CODE) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                deleteOriginalFiles()
-            } else {
-                Toast.makeText(this, "Permission denied - cannot delete files", Toast.LENGTH_LONG).show()
-                finish()
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+
+        when (requestCode) {
+            PERMISSION_IMAGES_REQUEST_CODE -> {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    // Legacy flow
+                    if (granted) {
+                        deleteOriginalFilesLegacy()
+                    } else {
+                        Toast.makeText(this, "Permission denied - cannot delete files", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                } else {
+                    // Android 11+ flow
+                    if (granted) {
+                        queryAndDeleteImages()
+                    } else {
+                        Log.d(TAG, "Image permission denied")
+                        if (videoFileNames.isNotEmpty()) {
+                            startVideoDeletion()
+                        } else {
+                            showDeletionSummary()
+                        }
+                    }
+                }
+            }
+            PERMISSION_VIDEOS_REQUEST_CODE -> {
+                if (granted) {
+                    queryAndDeleteVideos()
+                } else {
+                    Log.d(TAG, "Video permission denied")
+                    showDeletionSummary()
+                }
             }
         }
     }
 
-    private fun findMediaStoreUriByName(fileName: String): Uri? {
-        // Search MediaStore for a file with this name
-        val projection = arrayOf(MediaStore.Images.Media._ID)
-        val selection = "${MediaStore.Images.Media.DISPLAY_NAME} = ?"
+    private fun findImageUriByName(fileName: String): Uri? {
+        return queryMediaStore(fileName, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+    }
+
+    private fun findVideoUriByName(fileName: String): Uri? {
+        return queryMediaStore(fileName, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+    }
+
+    private fun queryMediaStore(fileName: String, contentUri: Uri): Uri? {
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
         val selectionArgs = arrayOf(fileName)
 
         try {
             contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                contentUri,
                 projection,
                 selection,
                 selectionArgs,
-                "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val id = cursor.getLong(0)
-                    Log.d(TAG, "Found MediaStore ID $id for file $fileName")
-                    return Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString())
+                    Log.d(TAG, "Found MediaStore ID $id for file $fileName in $contentUri")
+                    return Uri.withAppendedPath(contentUri, id.toString())
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to find MediaStore URI for $fileName", e)
+            Log.e(TAG, "Failed to query MediaStore for $fileName", e)
         }
 
-        Log.w(TAG, "No MediaStore entry found for $fileName")
         return null
     }
 
-    private fun deleteOriginalFiles() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Android 11+ - use MediaStore delete request (shows system dialog)
-            // Find files by name in MediaStore (works around MIUI sharing copies)
-            val mediaUris = pendingFiles.mapNotNull { fileInfo ->
-                findMediaStoreUriByName(fileInfo.name)
-            }
+    private fun deleteOriginalFilesLegacy() {
+        // Android 10 and below - try DocumentsContract
+        var deletedCount = 0
+        var failedCount = 0
 
-            if (mediaUris.isEmpty()) {
-                Log.e(TAG, "No matching files found in MediaStore")
-                Toast.makeText(this, "Cannot find original files to delete", Toast.LENGTH_LONG).show()
-                finish()
-                return
-            }
-
-            Log.d(TAG, "Found ${mediaUris.size} files to delete out of ${pendingFiles.size}")
-
+        for (fileInfo in pendingFiles) {
             try {
-                val deleteRequest = MediaStore.createDeleteRequest(contentResolver, mediaUris)
-                startIntentSenderForResult(
-                    deleteRequest.intentSender,
-                    DELETE_REQUEST_CODE,
-                    null, 0, 0, 0
-                )
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to create delete request", e)
-                Toast.makeText(this, "Could not delete files: ${e.message}", Toast.LENGTH_LONG).show()
-                finish()
-            }
-        } else {
-            // Android 10 and below - try DocumentsContract
-            var deletedCount = 0
-            var failedCount = 0
-
-            for (fileInfo in pendingFiles) {
-                try {
-                    val deleted = DocumentsContract.deleteDocument(contentResolver, fileInfo.uri)
-                    if (deleted) {
-                        deletedCount++
-                    } else {
-                        failedCount++
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to delete ${fileInfo.name}", e)
+                val deleted = DocumentsContract.deleteDocument(contentResolver, fileInfo.uri)
+                if (deleted) {
+                    deletedCount++
+                } else {
                     failedCount++
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to delete ${fileInfo.name}", e)
+                failedCount++
             }
-
-            val message = when {
-                failedCount == 0 -> "$deletedCount file(s) deleted"
-                deletedCount == 0 -> "Could not delete files (no permission)"
-                else -> "$deletedCount deleted, $failedCount failed"
-            }
-
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            finish()
         }
+
+        val message = when {
+            failedCount == 0 -> "$deletedCount file(s) deleted"
+            deletedCount == 0 -> "Could not delete files (no permission)"
+            else -> "$deletedCount deleted, $failedCount failed"
+        }
+
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        finish()
+    }
+
+    private fun requestDeleteImages() {
+        try {
+            val deleteRequest = MediaStore.createDeleteRequest(contentResolver, pendingImageUris)
+            startIntentSenderForResult(
+                deleteRequest.intentSender,
+                DELETE_IMAGES_REQUEST_CODE,
+                null, 0, 0, 0
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create image delete request", e)
+            // Continue to videos even if images fail
+            startVideoDeletion()
+        }
+    }
+
+    private fun requestDeleteVideos() {
+        try {
+            val deleteRequest = MediaStore.createDeleteRequest(contentResolver, pendingVideoUris)
+            startIntentSenderForResult(
+                deleteRequest.intentSender,
+                DELETE_VIDEOS_REQUEST_CODE,
+                null, 0, 0, 0
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to create video delete request", e)
+            showDeletionSummary()
+        }
+    }
+
+    private fun showDeletionSummary() {
+        val totalDeleted = deletedImagesCount + deletedVideosCount
+        val totalFiles = pendingImageUris.size + pendingVideoUris.size
+        val message = if (totalDeleted == totalFiles) {
+            "$totalDeleted file(s) deleted"
+        } else {
+            "$totalDeleted of $totalFiles file(s) deleted"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        finish()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == DELETE_REQUEST_CODE) {
-            val message = if (resultCode == Activity.RESULT_OK) {
-                "${pendingFiles.size} file(s) deleted"
-            } else {
-                "Files kept on device"
+        when (requestCode) {
+            DELETE_IMAGES_REQUEST_CODE -> {
+                if (resultCode == Activity.RESULT_OK) {
+                    deletedImagesCount = pendingImageUris.size
+                    Log.d(TAG, "Deleted $deletedImagesCount images")
+                }
+                // Continue to videos if there are any
+                if (videoFileNames.isNotEmpty()) {
+                    startVideoDeletion()
+                } else {
+                    showDeletionSummary()
+                }
             }
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            finish()
+            DELETE_VIDEOS_REQUEST_CODE -> {
+                if (resultCode == Activity.RESULT_OK) {
+                    deletedVideosCount = pendingVideoUris.size
+                    Log.d(TAG, "Deleted $deletedVideosCount videos")
+                }
+                showDeletionSummary()
+            }
         }
     }
 
